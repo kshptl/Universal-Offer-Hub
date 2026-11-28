@@ -218,3 +218,7 @@ Bugs and requests: [open an issue](../../issues), or message [u/pateljay134](htt
 ## License
 
 See [`LICENSE`](./LICENSE).
+
+## Raspberry Pi and ChatGPT
+
+The fork includes a daily read-only Amex refresh, a Venture X import through the existing extension, and a private ChatGPT connection through OpenAI Secure MCP Tunnel. See [Raspberry Pi setup](pi/README.md).

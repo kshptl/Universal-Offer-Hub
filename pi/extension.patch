@@ -1,0 +1,119 @@
+diff --git a/manifest.json b/manifest.json
+--- a/manifest.json
++++ b/manifest.json
+@@ -10,7 +10,8 @@
+     "tabs",
+     "tabGroups",
+     "alarms",
+-    "sidePanel"
++    "sidePanel",
++    "nativeMessaging"
+   ],
+   "host_permissions": [
+     "*://*.chase.com/*",
+@@ -29,6 +30,12 @@
+     "default_popup": "popup/popup.html",
+     "default_title": "Universal Offer Hub"
+   },
++  "web_accessible_resources": [
++    {
++      "resources": ["amex-collector.html"],
++      "matches": ["http://127.0.0.1/*"]
++    }
++  ],
+   "content_scripts": [
+     {
+       "matches": [
+diff --git a/mcp/offer-hub-mcp.js b/mcp/offer-hub-mcp.js
+--- a/mcp/offer-hub-mcp.js
++++ b/mcp/offer-hub-mcp.js
+@@ -34,6 +34,7 @@
+   return path.resolve(dir.replace(/^~(?=$|[\\/])/, os.homedir()));
+ }
+ var DIR = folder(), FILE = path.join(DIR, "offers.json");
++var AMEX_DIR = process.env.OFFER_HUB_AMEX_DIR;
+ 
+ /* ---------- reading offers.json ---------- */
+ 
+@@ -45,7 +46,30 @@
+       "Claude Desktop app, and choose a folder in step 1. Then pick that same folder in Claude's settings for Offer Hub.");
+   }
+   if (st.mtimeMs !== cache.mtime) cache = { mtime: st.mtimeMs, data: JSON.parse(fs.readFileSync(FILE, "utf8")) };
+-  return cache.data;
++  return AMEX_DIR ? mergeAmex(cache.data) : cache.data;
++}
++
++function readAmexFile(name) {
++  try { return JSON.parse(fs.readFileSync(path.join(AMEX_DIR, name), "utf8")); }
++  catch (e) { if (e.code === "ENOENT") return null; throw e; }
++}
++
++function mergeAmex(base) {
++  var snapshot = readAmexFile("offers.json"), status = readAmexFile("status.json");
++  var data = Object.assign({}, base, { amexStatus: status, amexAsOf: snapshot && snapshot.generated_at });
++  if (!snapshot) return data;
++  var scanned = new Set(snapshot.scanned_card_endings || []);
++  var prior = (base.offers || []).filter(function (offer) {
++    return offer.source !== "Amex" || offer.status !== "available" || !scanned.has(offer.card_last_digits);
++  });
++  var knownCards = new Set((base.cards || []).map(function (card) { return card.issuer + "|" + card.last_digits; }));
++  data.offers = prior.concat(snapshot.offers.map(function (offer) {
++    return Object.assign({}, offer, { fromAmexRefresh: true });
++  }));
++  data.cards = (base.cards || []).concat(snapshot.cards.filter(function (card) {
++    return !knownCards.has(card.issuer + "|" + card.last_digits);
++  }));
++  return data;
+ }
+ 
+ // "2026-10-31" -> the end of that day here, so an offer ending today still counts.
+@@ -62,11 +86,12 @@
+     if (end != null && end < now && !includeExpired) return;
+     var k = o.source + "|" + UOH.compact(o.merchant) + "|" + UOH.compact(o.offer), r = byKey[k];
+     if (!r) {
+-      r = byKey[k] = { store: o.merchant, offer: o.offer, source: o.source, cards: [], category: o.category || "",
++      r = byKey[k] = { store: o.merchant, offer: o.offer, source: o.source, cards: [], availableCards: [], category: o.category || "",
+                        expires: o.expires || "", end: end, firstSeen: o.first_seen || "" };
+       out.push(r);
+     }
+     if (o.card && r.cards.indexOf(o.card) < 0) r.cards.push(o.card);
++    if (o.fromAmexRefresh && o.card && r.availableCards.indexOf(o.card) < 0) r.availableCards.push(o.card);
+     if (end != null && (r.end == null || end < r.end)) { r.end = end; r.expires = o.expires; }
+     if (o.first_seen && (!r.firstSeen || o.first_seen < r.firstSeen)) r.firstSeen = o.first_seen;
+   });
+@@ -82,9 +107,22 @@
+ function line(r) {
+   return [r.store, r.offer, r.cards.join(", "),
+           r.expires ? r.expires + " (" + (r.daysLeft === 0 ? "today" : r.daysLeft + "d") + ")" : "no end date",
+-          r.category, r.isNew ? "new" : ""].join(" | ");
+-}
+-function asOf(data) { return data.generated_at ? " Data: offers.json written " + data.generated_at.replace("T", " ").slice(0, 16) + " UTC." : ""; }
++          r.category, r.isNew ? "new" : ""].join(" | ") +
++    (r.availableCards.length ? " | Enrollment required on " + r.availableCards.join(", ") : "");
++}
++function asOf(data) {
++  var result = data.generated_at ? " Data: offers.json written " + data.generated_at.replace("T", " ").slice(0, 16) + " UTC." : "";
++  if (!AMEX_DIR) return result;
++  if (data.amexAsOf) result += " Amex available offers last refreshed " + data.amexAsOf.replace("T", " ").slice(0, 16) + " UTC.";
++  if (data.amexStatus && data.amexStatus.state === "login_required") {
++    result += " Amex requires sign-in on the Pi to refresh. The current Amex availability is unknown.";
++  } else if (data.amexStatus && data.amexStatus.state === "failed") {
++    result += " The latest Amex refresh failed. Current Amex availability is unknown.";
++  } else if (!data.amexAsOf) {
++    result += " Amex has no successful refresh yet. Current Amex availability is unknown.";
++  }
++  return result;
++}
+ 
+ /* ---------- tools ---------- */
+ 
+@@ -175,6 +213,9 @@
+   var soon = list.filter(function (r) { return r.daysLeft != null && r.daysLeft <= 7; }).length;
+   var fresh = list.filter(function (r) { return r.isNew; }).length;
+   var age = data.generated_at ? (now - Date.parse(data.generated_at)) / DAY : null;
++  if (!list.length && AMEX_DIR && (!data.amexAsOf || (data.amexStatus && data.amexStatus.state !== "ok"))) {
++    return "The Pi has no active offers in its local cache." + asOf(data);
++  }
+   return list.length + " active offers (one per offer, across cards)." + asOf(data) + "\n" +
+     "By issuer or store: " + Object.keys(by).sort().map(function (k) { return k + " " + by[k]; }).join(", ") + "\n" +
+     "Expiring within 7 days: " + soon + "\nNew this week: " + fresh +

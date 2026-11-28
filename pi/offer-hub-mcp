@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+pi_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+export OFFER_HUB_AMEX_DIR="${OFFER_HUB_AMEX_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/offer-hub/amex}"
+exec "${OFFER_HUB_NODE:-node}" "$pi_dir/../Universal-Offer-Hub/mcp/offer-hub-mcp.js" --dir "${OFFER_HUB_EXPORT_DIR:-$HOME/Offer Hub}"
